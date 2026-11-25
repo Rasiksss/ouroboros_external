@@ -75,6 +75,7 @@ export type ChatRun = {
  * С аргументами бэкенд зовёт тул НАПРЯМУЮ (детерминированно, без модели);
  * без аргументов — pin через tool_choice (модель обязана позвать этот тул). */
 export type SendOpts = {
+  scope?: "all_workspace";
   pinnedTool?: string;
   pinnedToolArgs?: Record<string, unknown>;
   /** Документы, которые пользователь ВИДИТ приложенными в композере. Страховка
@@ -877,7 +878,7 @@ export function useChatRun(
       );
       // Список документов экрана мог ещё не обновиться — имя берём из реестра
       // загрузки, иначе только что приложенный файл не показался бы в пузыре.
-      const attachedNow = docIdsForTurn
+      const attachedNow = (sendOpts?.scope ? [] : docIdsForTurn)
         .filter((id) => !priorDocs.has(id))
         .map((id) => ({
           doc_id: id,
@@ -889,7 +890,7 @@ export function useChatRun(
       // Второй аргумент — ТОЛЬКО что приложенные: раскладку трогает лишь
       // первая отправка документа, дальше обычные сообщения в том же чате
       // не имеют права двигать окна.
-      if (docIdsForTurn.length) {
+      if (!sendOpts?.scope && docIdsForTurn.length) {
         void opts.onTurnDocs?.(docIdsForTurn, attachedNow.map((d) => d.doc_id));
       }
 
@@ -945,6 +946,7 @@ export function useChatRun(
           session_id: p.session_id ?? "",
           message: text,
           doc_ids: docIdsForTurn,
+          scope: sendOpts?.scope,
           arch,
           // Чат внутри проекта скоупится на ПАПКУ — иначе не увидит её файлы.
           project_id: p.folder_id ?? p.id,

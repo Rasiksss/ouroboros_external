@@ -13,7 +13,7 @@ import { stripGfmTables } from "@/lib/gfm-tables";
 import { thinkingLines } from "@/lib/thinking-lines";
 import { activeStepOf } from "@/lib/active-step";
 import remarkGfm from "remark-gfm";
-import { projectSourceDownloadUrl } from "@/lib/api";
+import { listDocuments, projectSourceDownloadUrl, type DocumentSummary } from "@/lib/api";
 import { rowsFromExtraction, typedResultId } from "@/lib/projects";
 import type { Beat, ExtractionMessage, Project, TextMessage } from "@/lib/projects";
 import { interruptedNotice, type InterruptedState } from "@/lib/run-recovery";
@@ -26,14 +26,14 @@ import {
 } from "@/components/workspace/use-doc-upload";
 import { ChatDotsMenu, useWorkspaceSafe } from "@/components/workspace/panes/files-in-chat";
 import { PlusMenu, SendControl } from "@/components/workspace/panes/composer-menus";
+import { TurnDocumentNames } from "@/components/workspace/panes/turn-document-names";
 import { cn } from "@/lib/utils";
 import { assistantAnswerLayout } from "@/lib/assistant-answer-layout";
 
 /**
  * Панель чата: живая переписка проекта. Сообщения пользователя — вправо на
  * подложке поверхности, ответы агента — текстом без рамки; время появляется при
- * наведении. Композер: «+» слева, «Отправить» справа, никаких переключателей
- * режима — навык выбирает агент сам.
+ * наведении. Композер: «+» слева, «Отправить» справа.
  *
  * Рантайм хода (отправка, поток, реаттач, «Стоп») живёт в useChatRun — панель
  * его только рисует. Рисуем ИМЕННО `run.project`, а не проп: страница читает
@@ -88,8 +88,24 @@ export function ChatPane({
     return () => setChatRun(null);
   }, [setChatRun, run.streaming, run.send]);
   const messages = useMemo(() => live?.messages ?? [], [live?.messages]);
+  const [folderFiles, setFolderFiles] = useState<DocumentSummary[]>([]);
+  const answerDocs = [...(ws?.docs ?? []), ...folderFiles];
+  const knownIds = new Set(answerDocs.map((doc) => doc.doc_id));
+  const missingIds = [...new Set(messages.flatMap((message) =>
+    message.role === "assistant" ? message.turnDocumentIds ?? [] : [],
+  ))].filter((id) => !knownIds.has(id)).sort().join(",");
+  useEffect(() => {
+    if (!missingIds) return;
+    let active = true;
+    void listDocuments().then((files) => {
+      if (active) setFolderFiles(files);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [live?.id, missingIds]);
 
   const [draft, setDraft] = useState("");
+  const [scopeChatId, setScopeChatId] = useState<string | null>(null);
+  const folderScope = !!live && scopeChatId === live.id;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const atBottomRef = useRef(true);
   // Прикрепление файла из композера («+»): загрузка и статус живут в use-doc-upload,
@@ -149,7 +165,11 @@ export function ChatPane({
       .filter((i) => i.doc_id && i.stage !== "error" && i.stage !== "unknown")
       .map((i) => i.doc_id!);
     setDraft("");
-    void run.send(text, { ...opts, extraDocIds: chipDocIds });
+    void run.send(text, {
+      ...opts,
+      extraDocIds: chipDocIds,
+      scope: folderScope && !opts?.pinnedTool ? "all_workspace" : undefined,
+    });
   };
 
   // Документ для шорткатов: активный в рабочем экране, иначе первый в чате.
@@ -220,6 +240,7 @@ export function ChatPane({
               <AssistantRow
                 key={m.id}
                 message={m}
+                docs={answerDocs}
                 projectId={live?.id ?? ""}
                 // Ход ЖИВ — это состояние ПРОГОНА, а не подписки и не текста
                 // (жалобы Nate 19.08 п.4-6 и 31.08). При обрыве SSE сторож
@@ -275,6 +296,15 @@ export function ChatPane({
             placeholder="Спросите про отчётность — агент найдёт цифру и покажет страницу"
             className="w-full resize-none bg-transparent px-2 py-1 text-[13px] outline-none placeholder:text-[var(--color-neutral-500)] disabled:cursor-not-allowed"
           />
+          <label className="ml-2 inline-flex items-center gap-2 text-[13px] text-[var(--color-neutral-700)]">
+            <input
+              type="checkbox"
+              checked={folderScope}
+              disabled={!live}
+              onChange={(event) => setScopeChatId(event.target.checked ? live?.id ?? null : null)}
+            />
+            Все документы папки
+          </label>
           <div className="flex items-center justify-between pt-1">
             {/* «+» — меню настроек хода: файл, роль, поиск в интернете.
                 Неподключённое (модель, почта) показывается честно выключенным. */}
@@ -507,6 +537,7 @@ function UserRow({ message }: { message: TextMessage }) {
 
 function AssistantRow({
   message,
+  docs,
   projectId,
   extraction,
   streaming,
@@ -515,6 +546,7 @@ function AssistantRow({
   onReconnect,
 }: {
   message: TextMessage;
+  docs?: DocumentSummary[];
   projectId: string;
   /** Ход этого сообщения ИДЁТ ПРЯМО СЕЙЧАС. */
   streaming?: boolean;
@@ -601,6 +633,7 @@ function AssistantRow({
         <ExtractionBody message={message} extraction={extraction} />
       )}
       <TypedErrors errors={message.typedErrors ?? []} />
+      <TurnDocumentNames ids={message.turnDocumentIds} docs={docs} />
 
       {message.thinking && (
         <ThinkingLine text={message.thinking} since={message.created_at} />

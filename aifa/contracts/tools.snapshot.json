@@ -1,11 +1,12 @@
 {
   "snapshot_version": 1,
-  "adr": "ADR-0098",
-  "note": "Режим market без отчёта, сценарий market_digest, параметры окна и полное чтение DigestOutput по artifact_offset.",
-  "budget_chars": 6127,
+  "adr": "ADR-0105",
+  "note": "Адресация циклов, поиск и сравнение фактов (ADR-0103, ADR-0104, ADR-0105).",
+  "budget_chars": 7300,
   "tools": {
     "aifa_open": {
       "arguments": [
+        "doc_id",
         "mode"
       ],
       "required": [],
@@ -33,6 +34,7 @@
         "artifact_ids",
         "artifact_index",
         "artifact_offset",
+        "doc_id",
         "registry_offset",
         "view"
       ],
@@ -45,6 +47,7 @@
     "aifa_doc": {
       "arguments": [
         "doc_id",
+        "offset",
         "pages",
         "query"
       ],
@@ -54,9 +57,39 @@
       "timeout_sec": 300,
       "result_limit": 12000
     },
+    "aifa_search": {
+      "arguments": [
+        "doc_ids",
+        "limit",
+        "mode",
+        "query"
+      ],
+      "required": [
+        "query"
+      ],
+      "safety_policy": "skip",
+      "capability_class": "read_only",
+      "timeout_sec": 300,
+      "result_limit": 12000
+    },
+    "aifa_compare": {
+      "arguments": [
+        "artifact_ids",
+        "preset"
+      ],
+      "required": [
+        "artifact_ids",
+        "preset"
+      ],
+      "safety_policy": "skip",
+      "capability_class": "read_only",
+      "timeout_sec": 300,
+      "result_limit": 12000
+    },
     "aifa_atoms": {
       "arguments": [
         "action",
+        "doc_id",
         "name",
         "offset"
       ],
@@ -70,6 +103,7 @@
     },
     "aifa_move": {
       "arguments": [
+        "doc_id",
         "files",
         "goals",
         "new_atoms",
@@ -90,6 +124,7 @@
     "aifa_register_atom": {
       "arguments": [
         "code",
+        "doc_id",
         "name",
         "output_schema",
         "output_type",
@@ -112,6 +147,7 @@
     "aifa_report": {
       "arguments": [
         "code",
+        "doc_id",
         "label",
         "note",
         "status"

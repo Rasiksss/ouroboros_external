@@ -10,6 +10,7 @@ import secrets
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator
 
@@ -27,6 +28,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
+log = logging.getLogger(__name__)
 
 from finengine.assistant.ouro_client import OuroUnavailable  # noqa: E402
 from finengine.assistant.ouro_files import FileRefused, catalog, legacy_office_refusal  # noqa: E402
@@ -34,7 +36,9 @@ from finengine.auth.bootstrap import bootstrap_admin  # noqa: E402
 from finengine.auth.db import User  # noqa: E402
 from finengine.auth.dependencies import get_current_user  # noqa: E402
 from finengine.auth.routes import router as auth_router  # noqa: E402
+from finengine.auth.visibility import user_can_see  # noqa: E402
 from finengine.demo.routes import router as demo_router  # noqa: E402
+from finengine.search import indexing  # noqa: E402
 from finengine.config import settings  # noqa: E402
 from finengine.ingestion.pdf_parser import parse_pdf  # noqa: E402
 from finengine.ingestion.document_store import get_store  # noqa: E402
@@ -552,14 +556,17 @@ def _parse_doc_in_background(
                 relevant = [c for c in ch if c.chunk_type in ("text", "financial_table", "table")]
                 relevant.sort(key=lambda c: (c.page or 0, 0 if c.chunk_type == "financial_table" else 1))
                 seen = set()
-                uniq: list = []
+                pages: dict[int, list[str]] = {}
                 for c in relevant:
                     key = (c.page, c.chunk_type, c.content[:80])
                     if key in seen:
                         continue
                     seen.add(key)
-                    uniq.append(c)
-                full_text = "\n\n".join(c.content for c in uniq)
+                    pages.setdefault(c.page, []).append(c.content)
+                full_text = "\n\n".join(
+                    f"===PAGE {page}===\n" + "\n\n".join(contents)
+                    for page, contents in pages.items()
+                )
         elif filename.lower().endswith((".txt", ".md")):
             full_text = file_path.read_text(encoding="utf-8")
         else:
@@ -571,8 +578,10 @@ def _parse_doc_in_background(
         # Публикация атомарна внутри хранилища: поллинг статуса и тул никогда
         # не увидят полу-записанный текст и не сочтут его готовым.
         from finengine.store.blobs import save_document_text  # noqa: PLC0415
+        from finengine.assistant.doc_pages import pages_of  # noqa: PLC0415
 
         save_document_text(doc_id, full_text)
+        get_store().set_text_pages(doc_id, len(pages_of(full_text)))
         # Stamp which backend produced this sidecar — useful for diag and
         # for the per-doc "Источник OCR" badge in the UI.
         try:
@@ -609,6 +618,8 @@ def _parse_doc_in_background(
                     {k: meta.meta_card.get(k) for k in ("doc_kind", "issuer", "period", "error")})
             except Exception:
                 _log_card.getLogger(__name__).exception("метакарта %s не снята", doc_id)
+
+        indexing.index_document(doc_id)
     except Exception as e:
         import logging
         logging.exception("Background parse failed for %s: %s", doc_id, e)
@@ -627,6 +638,7 @@ async def upload_document(
     doc_type: str = Form(""),
     company_type: str = Form("unknown"),
     ocr_engine: str = Form("idp"),
+    workspace_id: str = Form(""),
     # Новый экран грузит файл СРАЗУ, а распознавать просит только когда
     # пользователь отправил документ в чат: до этого момента тратить облачный
     # OCR не на что (пользователь может передумать или добавить ещё файлы).
@@ -644,6 +656,16 @@ async def upload_document(
     refusal = legacy_office_refusal(file.filename or "")
     if refusal is not None:
         raise HTTPException(status_code=400, detail=refusal.text)
+
+    # ADR-0101: workspace_id принадлежит вызывающему или создаётся для него.
+    workspace_id = workspace_id.strip()
+    if workspace_id:
+        try:
+            get_store().workspace_store.upsert_workspace(
+                owner_id=user.id, workspace_id=workspace_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="workspace not found") from exc
+
     try:
         parsed_doc_type = DocType(doc_type) if doc_type else DocType.OTHER
         parsed_company_type = CompanyType(company_type) if company_type else CompanyType.UNKNOWN
@@ -704,6 +726,7 @@ async def upload_document(
         company_type=parsed_company_type,
         period=period,
         owner_id=user.id,
+        workspace_id=workspace_id,
         sha256=stored.sha256,
         catalog_file_id=stored.file_id,
     )
@@ -1219,9 +1242,7 @@ def _user_can_see(doc: DocumentMeta, user: User) -> bool:
     owner_id field existed — pydantic won't synthesise the default for
     unpickled objects, so direct attribute access throws AttributeError.
     """
-    if user.is_admin:
-        return True
-    return getattr(doc, "owner_id", 0) == user.id
+    return user_can_see(doc, user)
 
 
 def _docs_of_the_turn(doc_ids: list[str], user: User) -> list[str]:
@@ -1273,13 +1294,33 @@ def _docs_of_the_turn(doc_ids: list[str], user: User) -> list[str]:
     return owned
 
 
-def _chat_turn_docs(request: QueryRequest, user: User, agent) -> list[str]:
+def _turn_workspace_id(project_id: str, user: User) -> str:
+    if project_id and any(
+        isinstance(folder, dict) and folder.get("id") == project_id
+        for folder in get_dialog_store().load(user.id).get("folders") or []
+    ):
+        workspace = get_store().workspace_store.get_workspace(project_id)
+        if workspace is not None and workspace["owner_id"] == user.id:
+            return project_id
+    return f"owner:{user.id}"
+
+
+def _chat_turn_docs(request: QueryRequest, user: User, agent, *, workspace_id: str = "") -> list[str]:
     """Единый owner-проверенный набор документов для обеих половин хода.
 
     Follow-up обычно не повторяет ``doc_ids``. Тогда источник — существующая
     Session агента. Новую Session здесь не создаём: настройка транспорта не
     должна менять состояние диалога.
     """
+    if request.scope == "all_workspace" and not request.pinned_tool:
+        docs = get_store().list_documents(
+            owner_id=user.id, workspace_id=workspace_id or _turn_workspace_id(request.project_id, user),
+        )
+        requested = set(request.doc_ids)
+        return _docs_of_the_turn(
+            [doc.doc_id for doc in docs if not requested or doc.doc_id in requested], user,
+        )
+
     candidate_docs = list(request.doc_ids or [])
     if not candidate_docs and request.session_id:
         candidate_docs = agent.session_doc_ids(
@@ -1415,6 +1456,7 @@ def delete_document(doc_id: str, user: User = Depends(get_current_user)):
             Path(doc.file_path).unlink(missing_ok=True)
 
     get_store().remove_document(doc_id)
+    indexing.delete_document(doc_id)
     return {"status": "deleted", "doc_id": doc_id}
 
 
@@ -1534,7 +1576,9 @@ def _turn_started(run_id: str) -> dict:
     }
 
 
-def _start_ouroboros_turn(request: QueryRequest, user: User, doc_ids: list[str], active_doc_id: str) -> dict:
+def _start_ouroboros_turn(
+    request: QueryRequest, user: User, doc_ids: list[str], active_doc_id: str, workspace_id: str,
+) -> dict:
     """Ход чата через ouroboros (шаг 10): прогон создаётся здесь, ведёт его `turn_gateway` (CONTRACTS.md §1)."""
     from finengine.assistant import composition
     from finengine.assistant import session_turns
@@ -1563,7 +1607,8 @@ def _start_ouroboros_turn(request: QueryRequest, user: User, doc_ids: list[str],
         run_id=run_id, owner_id=str(user.id), chat_id=chat_id, message=request.message, user_id=user.id,
         case_id=request.project_id or session_id, doc_ids=tuple(doc_ids), active_doc_id=active_doc_id,
         role=request.role or "", trace_id=trace_id,
-        web_search=request.web_search,
+        web_search=request.web_search, is_admin=user.is_admin,
+        scope=request.scope, workspace_id=workspace_id,
     ))
     # История сессии отбирается по её ходам (CONTRACTS.md §2.6): чат папки делят все её сессии.
     session_turns.record_turn(str(user.id), session_id, run_id=run_id, chat_id=chat_id)
@@ -1597,7 +1642,8 @@ async def chat_turn_start(request: QueryRequest, user: User = Depends(get_curren
     # `session_id` и реплику. Агент на таком ходу продолжает использовать
     # документы Session; nonce-скоуп обязан строиться из того же набора, иначе
     # после успешного OCR станция закономерно получает 403 по пустому пропуску.
-    _turn_docs = _chat_turn_docs(request, user, agent)
+    workspace_id = "" if request.pinned_tool else _turn_workspace_id(request.project_id, user)
+    _turn_docs = _chat_turn_docs(request, user, agent, workspace_id=workspace_id)
     _owned = set(_turn_docs)
     # Один набор для обеих половин хода: Session/evidence-gate и nonce-скоупа
     # станции. `request.doc_ids` здесь снова рассинхронизировал бы сохранённый
@@ -1607,7 +1653,7 @@ async def chat_turn_start(request: QueryRequest, user: User = Depends(get_curren
 
     # Шаг 10 (О3): ход ведёт ouroboros; внутри службы остаётся только детерминированный `pinned_tool`.
     if not request.pinned_tool:
-        return _start_ouroboros_turn(request, user, _owned_doc_ids, _owned_active)
+        return _start_ouroboros_turn(request, user, _owned_doc_ids, _owned_active, workspace_id)
 
     # #98 C3-2: гейтвей-петля хода. Явный эксперимент клиента (arch=aifa_gateway)
     # или глобальный флаг окружения. Кнопки с pinned_tool — всегда инлайн
@@ -2317,6 +2363,10 @@ def put_dialogs(
             )
         merged["saved_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         store.save(user.id, merged, changed_ids=report["touched"])
+        try:
+            _sync_workspaces_from_folders(user.id, merged.get("folders") or [])
+        except Exception:  # noqa: BLE001 — workspace write must not fail the push
+            log.exception("failed to sync workspaces for user %s", user.id)
     if report["missing"] or report["shrunk"]:
         build = req.headers.get("x-aifa-build", "") or "СТАРЫЙ БАНДЛ (без метки)"
         ua = req.headers.get("user-agent", "")[:120]
@@ -2332,6 +2382,27 @@ def put_dialogs(
         "projects_total": len(merged["projects"]),
         "restored_for_pusher": len(report["missing"]),
     }
+
+
+def _sync_workspaces_from_folders(user_id: int, folders: list[dict]) -> None:
+    """Создать/переименовать workspace для каждой валидной папки (ADR-0101, W2)."""
+    ws_store = get_store().workspace_store
+    for folder in folders:
+        if not isinstance(folder, dict):
+            continue
+        ws_id = folder.get("id")
+        if not isinstance(ws_id, str) or ws_id.startswith("owner:"):
+            continue
+        stamp = int(folder.get("updated_at") or folder.get("created_at") or 0)
+        try:
+            ws_store.upsert_workspace(
+                owner_id=user_id,
+                workspace_id=ws_id,
+                name=str(folder.get("name") or ""),
+                updated_at=datetime.fromtimestamp(stamp / 1000, tz=timezone.utc),
+            )
+        except ValueError:
+            log.warning("folder id %s collides with another owner or is invalid; skipped", ws_id)
 
 
 @app.delete("/dialogs")

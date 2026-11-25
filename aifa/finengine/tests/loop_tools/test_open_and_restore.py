@@ -24,8 +24,13 @@ from tool_harness import Plugin, ctx_of, first_line, open_run
 from finengine.assistant.loop_desk import LoopDesk
 from finengine.assistant.loop_opening import LoopOpening, NoDocument
 from finengine.assistant.tool_api import ToolApi
+from finengine.config import settings
+from finengine.ingestion.document_store import get_store
+from finengine.models.document import DocumentMeta
+from finengine.skills import run_orchestrator
 from finengine.skills.spec.dynamic_run import LoopSession
-from finengine.store import state
+from finengine.store import blobs, journals, state
+from finengine.store.documents import SqlDocumentStore
 
 CHAT = "p-lukoil"
 MESSAGE = "какая выручка за 2024 год?"
@@ -38,11 +43,14 @@ async def _forbidden(*args, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def agent_leads(monkeypatch: pytest.MonkeyPatch, coordination) -> None:
+def agent_leads(monkeypatch: pytest.MonkeyPatch, coordination, tmp_path) -> None:
     monkeypatch.setattr("finengine.skills.atoms.intent._default_complete", _forbidden)
     monkeypatch.setattr("finengine.skills.spec.dynamic_run._default_complete", _forbidden)
     locate, read_value = _make_fake_locate_and_read_value_executors({"SALES_REVENUE": 987_654.0})
     patched_build_registry(monkeypatch, locate, read_value)
+    url = f"sqlite:///{tmp_path}/documents.db"
+    monkeypatch.setattr(settings, "documents_database_url", url)
+    SqlDocumentStore(url).add_document(DocumentMeta(doc_id=DOC, filename=f"{DOC}.pdf", owner_id=OWNER), [])
 
 
 def turn(**changes):
@@ -51,10 +59,10 @@ def turn(**changes):
     return open_run(**{**fields, **changes})
 
 
-async def opened(desk: LoopDesk | None = None):
+async def opened(desk: LoopDesk | None = None, **changes):
     """Цикл открыт `aifa_open`; дальше его ведёт клиент-ouroboros."""
     desk = desk or LoopDesk()
-    run = turn()
+    run = turn(**changes)
     plugin = Plugin(ToolApi(Gateway(), LoopOpening(desk), desk))
     ctx = ctx_of(run.run_id, owner_id=str(OWNER), chat_id=CHAT)
     reply = await plugin.call("aifa_open", ctx)
@@ -106,7 +114,7 @@ async def test_the_role_chosen_in_the_interface_is_the_role_of_the_cycle() -> No
 async def test_the_cycle_survives_a_restart_of_the_process() -> None:
     """ADR-0023: состояние сохранено после открытия; новый процесс (пустой `LoopDesk`) поднимает его и ведёт дальше."""
     run, plugin, ctx, _ = await opened()
-    assert state.get(state.LOOP_SESSION, owner=OWNER, key=run.run_id) is not None
+    assert state.get(state.LOOP_SESSION, owner=OWNER, key=f"{run.run_id}/{DOC}") is not None
 
     restarted = LoopDesk()
     after = Plugin(ToolApi(Gateway(), LoopOpening(restarted), restarted))
@@ -124,7 +132,7 @@ async def test_a_turn_of_another_owner_finds_no_saved_cycle() -> None:
     """Граница владельца: сохранённый цикл читается только под ключом владельца хода."""
     run, plugin, _, _ = await opened()
 
-    assert state.get(state.LOOP_SESSION, owner=OWNER + 1, key=run.run_id) is None
+    assert state.get(state.LOOP_SESSION, owner=OWNER + 1, key=f"{run.run_id}/{DOC}") is None
     await plugin.close()
     await run.end()
 
@@ -160,7 +168,7 @@ async def test_every_move_is_saved_and_the_restored_cycle_goes_on_from_it() -> N
     """ADR-0023: состояние сохраняется после каждого хода; после перезапуска части цели, журнал и счётчики — те же."""
     run, plugin, ctx, _ = await opened()
     await plugin.call("aifa_move", ctx, MOVE)
-    saved = state.get(state.LOOP_SESSION, owner=OWNER, key=run.run_id)["state"]
+    saved = state.get(state.LOOP_SESSION, owner=OWNER, key=f"{run.run_id}/{DOC}")["state"]
     assert saved["turns"] == 1 and saved["journal"][0]["objective"] == "получить выручку"
 
     restarted = LoopDesk()
@@ -186,3 +194,156 @@ async def test_agent_loop_uses_the_configured_wall_budget(monkeypatch):
     assert isinstance(session, LoopSession)
     assert session.limits.max_wall_seconds == 2400.0
     await run.end()
+
+
+SECOND = "doc-second"
+
+
+@pytest.fixture
+async def saved_pair(monkeypatch, severstal_text):
+    get_store().add_document(DocumentMeta(doc_id=SECOND, filename="Другой отчёт.pdf", owner_id=OWNER), [])
+    text = {DOC: severstal_text, SECOND: severstal_text + "\nВторой документ."}
+    monkeypatch.setattr(blobs, "document_text", lambda doc_id, **kw: text.get(doc_id))
+    run, plugin, ctx, desk = await opened(doc_ids=(DOC, SECOND), active_doc_id=DOC, scope="all_workspace")
+    try:
+        assert first_line(await plugin.call("aifa_open", ctx, {"doc_id": SECOND})) == "ГОТОВО"
+        yield run, plugin, ctx, desk, text
+    finally:
+        await plugin.close()
+        await run.end()
+
+
+async def test_named_report_loop_survives_a_restart_and_finish_closes_both(saved_pair):
+    run, plugin, ctx, _, _ = saved_pair
+    assert first_line(await plugin.call("aifa_move", ctx, {**MOVE, "doc_id": SECOND})) == "ГОТОВО"
+    restored = LoopDesk()
+    after = Plugin(ToolApi(Gateway(), LoopOpening(restored), restored))
+    try:
+        reply = await after.call("aifa_state", ctx, {"doc_id": SECOND})
+        assert first_line(reply) == "ГОТОВО" and MOVE["objective"] in reply.text
+        assert restored.live(run.run_id, SECOND).session.turns == 1
+        assert first_line(await after.call("aifa_finish", ctx, {"action": "give_up"})) == "ПРИНЯТО"
+        for doc_id in (DOC, SECOND):
+            assert state.get(state.LOOP_SESSION, owner=OWNER, key=f"{run.run_id}/{doc_id}")["state"]["closed"]
+    finally:
+        await after.close()
+
+
+async def test_report_with_missing_text_is_not_restored(saved_pair):
+    run, _, ctx, original, text = saved_pair
+    before = original.live(run.run_id, SECOND).session.runtime.store.active_documents(OWNER, CHAT)
+    del text[SECOND]
+    restored = LoopDesk()
+    after = Plugin(ToolApi(Gateway(), LoopOpening(restored), restored))
+    try:
+        reply = await after.call("aifa_state", ctx, {"doc_id": SECOND})
+        assert first_line(reply) == "ОТКАЗ нет_цикла"
+        assert restored.live(run.run_id, SECOND) is None
+        assert original.live(run.run_id, SECOND).session.runtime.store.active_documents(OWNER, CHAT) == before
+        finished = await after.call("aifa_finish", ctx, {"action": "give_up"})
+        assert first_line(finished) == "ПРИНЯТО" and "Другой отчёт.pdf" in finished.text
+        assert state.get(state.LOOP_SESSION, owner=OWNER, key=f"{run.run_id}/{SECOND}")["state"]["closed"]
+    finally:
+        await after.close()
+
+
+async def test_sweep_deletes_saved_loops_that_were_not_restored_locally(saved_pair):
+    run, _, ctx, _, _ = saved_pair
+    restored = LoopDesk()
+    after = Plugin(ToolApi(Gateway(), LoopOpening(restored), restored))
+    try:
+        assert first_line(await after.call("aifa_state", ctx, {"doc_id": SECOND})) == "ГОТОВО"
+        assert restored.live(run.run_id, DOC) is None
+        await run.end()
+        restored._sweep()
+        assert state.get(state.LOOP_INDEX, owner=OWNER, key=run.run_id) is None
+        for doc_id in (DOC, SECOND):
+            assert state.get(state.LOOP_SESSION, owner=OWNER, key=f"{run.run_id}/{doc_id}") is None
+    finally:
+        await after.close()
+
+
+async def test_finish_after_an_interrupted_snapshot_write_publishes_once(saved_pair, monkeypatch):
+    run, plugin, ctx, _, _ = saved_pair
+    put = state.put
+    failed = False
+
+    def fail_once(kind, *, owner, key, doc):
+        nonlocal failed
+        if kind == state.LOOP_SESSION and key.endswith(f"/{SECOND}") and doc["state"]["closed"] and not failed:
+            failed = True
+            raise OSError("closing second snapshot interrupted")
+        put(kind, owner=owner, key=key, doc=doc)
+
+    monkeypatch.setattr(state, "put", fail_once)
+    assert (await plugin.call("aifa_finish", ctx, {"action": "give_up"})).status_code == 500
+    assert state.get(state.LOOP_SESSION, owner=OWNER, key=f"{run.run_id}/{DOC}")["state"]["closed"]
+    assert not state.get(state.LOOP_SESSION, owner=OWNER, key=f"{run.run_id}/{SECOND}")["state"]["closed"]
+
+    restored = LoopDesk()
+    after = Plugin(ToolApi(Gateway(), LoopOpening(restored), restored))
+    try:
+        move = await after.call("aifa_move", ctx, {**MOVE, "doc_id": SECOND})
+        assert first_line(move) == "ОТКАЗ цикл_закрыт"
+        assert first_line(await after.call("aifa_finish", ctx, {"action": "give_up"})) == "ПРИНЯТО"
+        assert first_line(await after.call("aifa_finish", ctx, {"action": "give_up"})) == "ОТКАЗ цикл_закрыт"
+        await run.end()
+        report_frames = [ev for ev in await run.events() if ev["type"] == "turn_documents"]
+        assert report_frames == [{"type": "turn_documents", "document_ids": [DOC, SECOND]}]
+    finally:
+        await after.close()
+
+
+@pytest.mark.parametrize("ack_failure", [False, True])
+async def test_finish_waits_for_run_owner_to_acknowledge_its_event_batch(saved_pair, monkeypatch, ack_failure):
+    run, plugin, ctx, _, _ = saved_pair
+    before = run_orchestrator.get_run(run.run_id)
+    sent = []
+    tell = run_orchestrator.tell_run
+
+    def command(run_id, payload):
+        sent.append(payload["cmd"])
+        return tell(run_id, payload)
+
+    cache = run_orchestrator.get_cache()
+    set_entry = cache.set
+    interrupted = False
+
+    def fail_ack_once(key, value, ttl_sec):
+        nonlocal interrupted
+        if ack_failure and key.endswith(":batch:aifa_finish") and not interrupted:
+            interrupted = True
+            raise OSError("ack temporarily unavailable")
+        return set_entry(key, value, ttl_sec)
+
+    with monkeypatch.context() as remote:
+        remote.setattr(run_orchestrator, "get_run", lambda _: None)
+        remote.setattr(run_orchestrator, "tell_run", command)
+        remote.setattr(cache, "set", fail_ack_once)
+        assert first_line(await plugin.call("aifa_finish", ctx, {"action": "give_up"})) == "ПРИНЯТО"
+
+    assert sent == ["emit_batch"] * (2 if ack_failure else 1)
+    assert [event["type"] for event in before.events].count("turn_documents") == 1
+    assert state.get(state.LOOP_INDEX, owner=OWNER, key=run.run_id)["closed"]
+
+
+async def test_finish_retries_a_failed_journal_write_without_duplicating_events(saved_pair, monkeypatch):
+    run, plugin, ctx, _, _ = saved_pair
+    owner = run_orchestrator.get_run(run.run_id)
+    journal = journals.get_journal_store()
+    append = journal.append
+    interrupted = False
+
+    def fail_once(kind, owner_key, key, entry):
+        nonlocal interrupted
+        if entry.get("type") == "turn_documents" and not interrupted:
+            interrupted = True
+            raise OSError("journal unavailable")
+        return append(kind, owner_key, key, entry)
+
+    monkeypatch.setattr(journal, "append", fail_once)
+    first = await plugin.call("aifa_finish", ctx, {"action": "give_up"})
+    assert first.status_code == 500
+    assert state.get(state.LOOP_INDEX, owner=OWNER, key=run.run_id)["finishing"]
+    assert first_line(await plugin.call("aifa_finish", ctx, {"action": "give_up"})) == "ПРИНЯТО"
+    assert [event["type"] for event in owner.events].count("turn_documents") == 1

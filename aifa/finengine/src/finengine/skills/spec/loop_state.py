@@ -5,7 +5,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from time import monotonic
 from typing import Any
 
@@ -31,6 +31,7 @@ class LoopOrigin:
     budget: dict[str, Any] | None = None    # бюджет графа, под которым цикл был открыт
     mode: str = "report"
     agent_id: str = ""
+    filename: str = ""
 
     def to_doc(self) -> dict[str, Any]:
         return {
@@ -40,6 +41,7 @@ class LoopOrigin:
             "methodology_version": self.methodology_version, "budget": self.budget,
             "mode": self.mode,
             "agent_id": self.agent_id,
+            "filename": self.filename,
         }
 
     @classmethod
@@ -51,6 +53,7 @@ class LoopOrigin:
             methodology_version=doc["methodology_version"], budget=doc["budget"],
             mode=doc.get("mode", "report"),
             agent_id=doc.get("agent_id", ""),
+            filename=doc.get("filename", ""),
         )
 
 
@@ -58,6 +61,9 @@ def state_of(session: LoopSession) -> dict[str, Any]:
     return {
         "turns": session.turns, "idle": session.idle, "rejected": session.rejected, "closed": session.closed,
         "elapsed": monotonic() - session.opened_at, "feedback": session.feedback,
+        "max_wall_seconds": session.limits.max_wall_seconds,
+        "max_moves": session.limits.max_moves,
+        "profile_id": session.run_passport.classification.profile_id if session.run_passport is not None else None,
         "created": session.created, "build_attempts": session.build_attempts,
         "evidence_generation": session.evidence_generation,
         "dead_end_actions": [[list(signature), generation] for signature, generation in session.dead_end_actions.items()],
@@ -77,6 +83,11 @@ def restore_state(session: LoopSession, doc: dict[str, Any]) -> None:
     session.turns, session.idle, session.rejected = doc["turns"], doc["idle"], doc["rejected"]
     session.closed, session.feedback = doc["closed"], doc["feedback"]
     session.opened_at = monotonic() - doc["elapsed"]
+    session.limits = replace(
+        session.limits,
+        max_wall_seconds=doc.get("max_wall_seconds", session.limits.max_wall_seconds),
+        max_moves=doc.get("max_moves", session.limits.max_moves),
+    )
     session.created, session.build_attempts = doc["created"], doc["build_attempts"]
     session.evidence_generation = doc["evidence_generation"]
     session.dead_end_actions = {tuple(signature): generation for signature, generation in doc["dead_end_actions"]}

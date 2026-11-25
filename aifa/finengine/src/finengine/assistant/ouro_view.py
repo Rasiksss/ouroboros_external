@@ -7,9 +7,15 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
+from decimal import Decimal
 from enum import StrEnum
+from itertools import groupby
 
 from finengine.assistant.doc_pages import Match, Page
+from finengine.models.document import DocumentMeta
+from finengine.search.search import SearchHit
+from finengine.skills.cross_document import Comparison, Exclusion
 from finengine.skills.spec.dynamic_run import (
     ARTIFACTS_HEADER,
     ARTIFACTS_TITLE,
@@ -58,8 +64,10 @@ class Refusal(StrEnum):
     ATTEMPTS_LIMIT = "лимит_попыток"
     ATOMS_LIMIT = "лимит_атомов"
     REPORTS_LIMIT = "лимит_отчётов"
+    LOOPS_LIMIT = "лимит_циклов"
     JOB_NOT_FOUND = "задание_не_найдено"
     SUBTASK_SILENT = "подзадача_не_ответила"
+    SEARCH_DOWN = "поиск_недоступен"
 
 
 def refusal(code: Refusal, why: str) -> str:
@@ -345,11 +353,16 @@ def limited(reason: str) -> str:
     return f"{Code.LIMIT}\nЦикл исчерпан: {reason}. Исполнять новые ходы нельзя — принимается только aifa_finish."
 
 
-def accepted(result: DynamicRunResult, *, reason: str = "", unfinished: list[str] | None = None) -> str:
+def accepted(
+    result: DynamicRunResult, *, reason: str = "", unfinished: list[str] | None = None,
+    filenames: tuple[str, ...] = (),
+) -> str:
     """Ответ `aifa_finish`: цикл закрыт; текст ответа пользователю пишет ouroboros (ADR-0044 п. 2).
 
     `unfinished` — подзадачи хода, которых служба не видела завершёнными (ADR-0043 п. 8): их снимает `cancel_task`."""
     lines = [f"{Code.ACCEPTED}", "Цикл закрыт."]
+    if filenames:
+        lines.append("Документы хода: " + ", ".join(filenames) + ".")
     if unfinished:
         lines.append(f"Подзадачи хода, которые ещё не закончили: {', '.join(unfinished)} — сними их cancel_task.")
     if result.deliverables:
@@ -359,10 +372,62 @@ def accepted(result: DynamicRunResult, *, reason: str = "", unfinished: list[str
     return "\n".join(lines)
 
 
-def documents(listed: list[tuple[str, str, int]]) -> str:
-    """Ответ `aifa_doc` без аргументов: документы хода (id, имя, число страниц)."""
-    lines = [f"{doc_id} | {name} | страниц: {pages}" for doc_id, name, pages in listed]
-    return f"{Code.READY}\n## Документы хода\ndoc_id | имя | страницы\n" + ("\n".join(lines) or "—")
+def documents(
+    listed: list[tuple[DocumentMeta, bool] | None], *, offset: int, total: int, limit: int,
+    ranking_unavailable: bool, fact_counts: dict[str, int],
+) -> str:
+    head = f"{Code.READY}\n## Документы хода\n"
+    if ranking_unavailable:
+        head += "ранжирование недоступно\n"
+    head += "doc_id | компания | страницы | файл | период | тип | язык | текст | факты Case\n"
+    lines: list[str] = []
+    size = len(head) + len(f"\nnext_offset={max(total, offset)}") + 4
+    following = offset
+    for entry in listed:
+        if entry is not None:
+            meta, ready = entry
+            card = meta.meta_card
+            fields = (
+                meta.doc_id, card.get("issuer") or meta.company_name or "—",
+                f"страниц: {meta.text_pages}" if ready else "страниц: —",
+                meta.filename, card.get("period") or meta.period or "—",
+                card.get("doc_kind") or meta.doc_type.value, meta.language, "готов" if ready else "не готов",
+                f"фактов: {fact_counts.get(meta.doc_id, 0)}",
+            )
+            line = _table_row(fields)
+            if size + len(line) + 1 > limit:
+                if not lines:
+                    return refusal(Refusal.BAD_ARGUMENTS, "Карточка документа не помещается в предел ответа.")
+                break
+            lines.append(line)
+            size += len(line) + 1
+        following += 1
+    next_offset = following if following < total else "null"
+    return head + ("\n".join(lines) or "—") + f"\nnext_offset={next_offset}"
+
+
+def _table_row(fields: tuple[object, ...]) -> str:
+    return " | ".join(" ".join(str(field).replace("|", "¦").split()) for field in fields)
+
+
+def turn_overview(
+    rows: list[tuple[object, ...]], unopened: tuple[str, ...], *, deadline: float | None, limit: int,
+) -> str:
+    end = datetime.fromtimestamp(deadline, tz=timezone.utc).isoformat(timespec="seconds") if deadline is not None else "—"
+    head = (
+        f"{Code.READY}\n## Обзор хода\nСрок: {end}\n"
+        "doc_id | файл | компания | период | профиль | ходов использовано | осталось\n"
+        + "\n".join(_table_row(row) for row in rows)
+        + "\nНе открыты: "
+    )
+    suffix = "… Остальные: aifa_doc."
+    room = limit - len(head)
+    if room < len(suffix):
+        return refusal(Refusal.BAD_ARGUMENTS, "Обзор хода превышает предел ответа.")
+    names = ", ".join(unopened) or "—"
+    if len(names) > room:
+        names = names[:room - len(suffix)].rsplit(", ", 1)[0] + suffix
+    return head + names
 
 
 def doc_pages(doc_id: str, shown: list[Page], wanted: str, *, limit: int) -> str:
@@ -394,3 +459,105 @@ def doc_matches(doc_id: str, query: str, matches: list[Match]) -> str:
         return f"{Code.READY}\n## {doc_id}, поиск «{query}»\nНичего не найдено."
     lines = [f"стр. {match.page}: …{match.fragment}…" for match in matches]
     return f"{Code.READY}\n## {doc_id}, поиск «{query}»\n" + "\n".join(lines)
+
+
+def _search_locator(hit: SearchHit) -> str:
+    page = f"стр. {hit.page}" if hit.page else "страница не определена"
+    return f"### {hit.document_id} | {page}"
+
+
+def _search_heading(hit: SearchHit) -> str:
+    section = f" | {hit.section_path}" if hit.section_path else ""
+    return _search_locator(hit) + section
+
+
+def search_hits(hits: list[SearchHit], *, degraded: bool, limit: int) -> str:
+    limit = max(0, limit)
+    head = f"{Code.READY}\n## Поиск по документам\n"
+    if degraded:
+        head += "деградированный поиск: OpenSearch недоступен, показаны совпадения по текстам\n"
+    if not hits:
+        return (head + "Ничего не найдено.")[:limit]
+    parts = [f"{_search_heading(hit)}\n{hit.content}\n\n" for hit in hits]
+    if len(head) + sum(map(len, parts)) <= limit:
+        return (head + "".join(parts)).rstrip()
+
+    marker = "\n…[ответ обрезан]"
+    room = limit - len(head) - len(marker)
+    shown = []
+    for part in parts:
+        if len(part) <= room:
+            shown.append(part)
+            room -= len(part)
+    excerpts = "".join(shown)
+    if not shown:
+        hit = hits[0]
+        heading = _search_heading(hit)
+        if len(heading) >= room // 2:
+            heading = _search_locator(hit)
+        excerpts = f"{heading}\n{hit.content}"[:max(room, 0)]
+    return (head + excerpts.rstrip() + marker)[:limit]
+
+
+def _compare_rows(
+    head: str, rows: list[tuple[str, str]], *, limit: int,
+) -> str:
+    if len(head) + sum(len(line) + 1 for _, line in rows) <= limit:
+        return "\n".join([head, *(line for _, line in rows)])
+    kept = []
+    size = len(head)
+    for name, line in rows:
+        if size + len(line) + 1 + 96 > limit:
+            break
+        kept.append(line)
+        size += len(line) + 1
+    skipped = rows[len(kept):]
+    note = f"Не показано строк: {len(skipped)}."
+    names = ", ".join(dict.fromkeys(_table_row((name,)) for name, _ in skipped))
+    available = limit - size - len(note) - 2
+    if available > 1:
+        note += " " + (names if len(names) <= available else names[:available - 1] + "…")
+    return "\n".join([head, *kept, note])[:limit]
+
+
+def _excluded_comparison_rows(missing: tuple[str, ...], excluded: tuple[Exclusion, ...]) -> list[tuple[str, str]]:
+    rows = [(item, _table_row(("Не найден", item))) for item in missing]
+    rows.extend((item.fact_id, _table_row(("Исключён", item.fact_id, item.reason))) for item in excluded)
+    return rows
+
+
+def compare_no_inputs(missing: tuple[str, ...], excluded: tuple[Exclusion, ...], *, limit: int) -> str:
+    return _compare_rows(
+        refusal(Refusal.NO_INPUTS, "Для сравнения нужны хотя бы два факта действующих документов."),
+        _excluded_comparison_rows(missing, excluded), limit=limit,
+    )
+
+
+def _decimal_text(value: Decimal) -> str:
+    return format(value.normalize(), "f")
+
+
+def compared(
+    result: Comparison, missing: tuple[str, ...], excluded: tuple[Exclusion, ...], *, limit: int,
+) -> str:
+    rows = _excluded_comparison_rows(missing, (*excluded, *result.excluded))
+    for row in result.rows:
+        title = " · ".join(part for part in (row.label, row.concept, row.period) if part)
+        rows.append((title, _table_row((title, row.status, row.note))))
+        for fact in row.facts:
+            rows.append((title, _table_row((
+                fact.document.company_name, fact.document.filename, fact.document.source_type, fact.period,
+                _decimal_text(fact.value), fact.unit, f"[{fact.artifact_id}]",
+            ))))
+        for figure in row.figures:
+            rows.append((title, _table_row((
+                figure.label, _decimal_text(figure.value), ", ".join(f"[{item}]" for item in figure.fact_ids),
+            ))))
+    for label, gaps in groupby(result.gaps, key=lambda row: row.label):
+        periods = ", ".join(f"{row.concept} {row.period}" for row in gaps)
+        rows.append((label, _table_row(("Нет фактов", label, periods))))
+    rows.extend(
+        (document.filename, _table_row(("Покрытие", document.filename, "нет фактов")))
+        for document, count in result.coverage if count == 0
+    )
+    return _compare_rows(f"{Code.READY}\n## Сравнение", rows, limit=limit)

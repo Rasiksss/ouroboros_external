@@ -22,11 +22,11 @@ ouroboros принимает его и проверяет результаты. 
 1. Ouroboros стоит в корне репозитория без единой правки; всё AIFA — в `aifa/`, навыки — в
    `skills/aifa-*` (ADR-0019).
 2. Два окружения Python и четыре образа: ouroboros, служба движка, фронтенд, Workstation (ADR-0020).
-3. Фронтенд и его события не меняются; служба движка — единственный собеседник фронтенда (ADR-0015).
+3. Служба движка — единственный собеседник фронтенда (ADR-0015). Дополнения к интерфейсу перечислены в CONTRACTS §1.
 4. Ход: служба открывает WebSocket браузерного транспорта ouroboros с заголовками владельца и чата,
    `client_message_id` = `run_id`; финальный ответ — непрогрессный кадр корневой задачи (ADR-0021).
-5. Ouroboros думает и решает; служба исполняет граф и хранит данные: девять инструментов
-   `aifa-engine`, у каждого правила цикла — код и тест в службе (ADR-0023, ADR-0042).
+5. Ouroboros планирует. Служба исполняет граф и хранит данные. В одном ходе до шести отчётных
+   циклов делят один `Case`, очередь и срок (ADR-0103). Правила цикла проверяются в службе.
 6. На время MVP ouroboros видит распознанный текст документов и все артефакты — только через
    инструменты `aifa-engine`; числа не обязаны идти из доказательной базы (ADR-0040).
 7. Навык подзадачи выбирает планировщик; служба навыков не знает и даёт всем подзадачам одни и те
@@ -148,6 +148,7 @@ C4Container
   System_Ext(caddy, "finengine-caddy-1", "общий с prod, не трогать")
   System_Ext(cloudru, "Cloud.ru")
   System_Ext(infproxy, "infproxy")
+  System_Ext(embed, "Провайдер эмбеддингов", "GigaChat или OpenRouter (ADR-0102)")
   System_Boundary(sym, "aifa-sym") {
     Container(frontend, "Фронтенд", "Next.js 16", "экран AIFA без изменений")
     Container(engine, "Служба движка", "FastAPI, Python 3.12, окружение finengine", "вход, ручки, журнал хода, конвейер, Case, проверки, внутренний API инструментов")
@@ -156,6 +157,7 @@ C4Container
     ContainerDb(ourodb, "База ouroboros", "PostgreSQL", "задачи, сообщения, каталог, настройки")
     ContainerDb(s3, "S3", "MinIO", "байты файлов каталога")
     Container(ws, "Workstation контура", "workstation-svc + слой комнаты", "сессии ouroboros и разовые комнаты службы, без сети")
+    ContainerDb(search, "OpenSearch", "2.x, один узел", "проекция поиска: карточки и чанки документов, пересобираемая (ADR-0102)")
   }
   Rel(analyst, caddy, "HTTPS")
   Rel(caddy, frontend, "HTTP")
@@ -169,6 +171,8 @@ C4Container
   Rel(ouro, s3, "S3 API")
   Rel(ouro, cloudru, "модель агента main")
   Rel(engine, infproxy, "модели извлечения")
+  Rel(engine, search, "индексация, поиск", "HTTP, FINENGINE_OPENSEARCH_URL")
+  Rel(engine, embed, "эмбеддинги")
 ```
 
 Где поднимать PostgreSQL и S3 на dev (новые контейнеры или новые базы в имеющихся) — открытый
@@ -192,8 +196,9 @@ C4Component
     Component(subtasks, "subtask_waits", "новый", "подзадачи хода: ожидание по кадру итога или aifa_report done")
     Component(pipeline, "конвейер", "есть", "intent, GraphPlanner, GraphExecutor, атомы, сценарии, Case")
     Component(room, "sealed_room", "есть, + заголовки", "разовая комната Workstation")
-    Component(files, "doc_store", "переделка", "doc_id и file_id, распознавание, отказ XLS/DOC")
+    Component(files, "doc_store", "переделка + workspace_id", "doc_id и file_id, распознавание, отказ XLS/DOC, workspace документа")
     Component(llm, "llm", "есть", "модели извлечения")
+    Component(search, "search", "новый", "индексация, выбор документов, чанки, деградированный поиск, reconcile (ADR-0102)")
   }
   ContainerDb(db, "База службы", "PostgreSQL")
   Container_Ext(ouro, "ouroboros")
@@ -210,6 +215,8 @@ C4Component
   Rel(toolapi, subtasks, "aifa_wait task_id")
   Rel(turn, subtasks, "кадр итога подзадачи")
   Rel(toolapi, files, "aifa_doc: распознанный текст")
+  Rel(toolapi, search, "aifa_search")
+  Rel(files, search, "индексация после распознавания, удаление")
   Rel(toolapi, view, "текст ответа")
   Rel(loop, pipeline, "шаги, сценарии по коду из частей цели агента")
   Rel(atoms, room, "проверка кода")
@@ -380,7 +387,7 @@ sequenceDiagram
 | Один ход — один владелец | заголовки владельца ставит только `ouro_client`; привязка вызова к ходу | F12, C3.0 |
 | Экран не меняется | события пишут прежние эмиттеры; общие SSE-фикстуры службы и фронтенда (ADR-0045) | C1.2 |
 | Ядро ouroboros не меняется | все правки в `aifa/`, `aifa-symbiosis/`, `skills/aifa-*` | F1 |
-| Цикл конечен | `RunLimits` в `loop_session`; 3 неудачные регистрации имени за ход цикла; срок подзадачи в `aifa_wait` и время цикла (ADR-0043 п. 3); очередь изменяющих вызовов; пределы подзадач ouroboros; `OUROBOROS_HARD_TIMEOUT_SEC` | C3.1, C3.8, C4.3, C4.9 |
+| Цикл конечен | `RunLimits` в `loop_session`; 3 неудачные регистрации имени за ход цикла; срок подзадачи в `aifa_wait` и время цикла (ADR-0043 п. 3); до шести отчётных циклов на ход, одна очередь и срок от первого цикла (ADR-0103); пределы подзадач ouroboros; `OUROBOROS_HARD_TIMEOUT_SEC` | C3.1, C3.8, C3.13, C3.14, C4.3, C4.9 |
 | Служба не знает навыков | навык называет задание планировщика; операции службы общие | C4.7 |
 
 ---

@@ -14,6 +14,8 @@ SCREEN_NAMES: dict[str, str] = {
     "aifa_wait": "financial_pipeline",
     "aifa_state": "read_source",
     "aifa_doc": "read_source",
+    "aifa_search": "read_source",
+    "aifa_compare": "read_source",
     "aifa_atoms": "read_source",
     "aifa_move": "financial_pipeline",
     "aifa_register_atom": "financial_pipeline",

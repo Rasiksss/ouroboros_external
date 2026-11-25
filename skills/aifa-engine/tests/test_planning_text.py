@@ -55,6 +55,21 @@ def test_open_always_opens_a_cycle_and_the_agent_plans_before_running_scenarios(
     assert "сценарий службы" in guide() and "references/scenarios.md" in guide()
 
 
+def test_multiple_documents_use_one_finish_and_reuse_case_facts() -> None:
+    section = guide().split("### Несколько документов", 1)[1].split("###", 1)[0]
+
+    for phrase in (
+        "aifa_doc(query=…)",
+        "aifa_open(doc_id=…)",
+        "до трёх целей",
+        "один `aifa_finish`",
+        "в текст задания",
+        "имена файлов",
+        "факты прошлых ходов",
+    ):
+        assert phrase in section
+
+
 def codes_table() -> list[tuple[str, str, str, str]]:
     """Строки таблицы `references/codes.md`: (код, инструменты, условие, действие)."""
     raw = (PLANNING / "references" / "codes.md").read_text(encoding="utf-8")
@@ -137,6 +152,28 @@ def test_the_document_is_read_by_pages_and_search_not_whole() -> None:
     assert "не целиком" in section
 
 
+def test_search_guidance_covers_modes_size_and_the_degraded_mark() -> None:
+    section = guide().split("### Документ и артефакты", 1)[1].split("###", 1)[0]
+
+    for phrase in (
+        "aifa_search",
+        "качественного ответа",
+        "нескольких документов",
+        "aifa_doc",
+        "точных страниц",
+        "двухстадийный",
+        'mode="lexical"',
+        "точных терминов и цифр",
+        "поиск_недоступен",
+        "до 8 чанков",
+        "до 3",
+        "limit",
+        "деградированный поиск",
+        "подстрокой",
+    ):
+        assert phrase in section, phrase
+
+
 def test_the_final_answer_is_the_models_own_and_finish_carries_the_evidence_ids() -> None:
     """ADR-0040 п. 1 и 4: канонического текста нет; `evidence_ids` передаются — по ним замер после MVP."""
     section = guide().split("### Завершение", 1)[1]
@@ -217,3 +254,18 @@ def test_a_file_built_in_the_sandbox_is_a_fallback_and_is_called_attached_only_w
     assert "Файл пользователю отдаёт служба — из `out/` принятого атома" in rule
     assert "`code_exec`, затем `file_read`" in rule and "запасной путь" in rule
     assert "Цикл исчерпан, а файла нет — так и скажи" in rule
+
+
+def test_comparison_presets_are_calculated_by_the_service_from_case_facts() -> None:
+    section = guide().split("### Сравнение", 1)[1].split("###", 1)[0]
+
+    for phrase in (
+        "aifa_compare",
+        "retrospective",
+        "peer_comparison",
+        "cross_source_verification",
+        "TOTAL_ASSETS",
+        "SALES_REVENUE",
+        "только показанные числа",
+    ):
+        assert phrase in section

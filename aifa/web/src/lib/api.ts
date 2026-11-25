@@ -420,6 +420,7 @@ export type ChatStreamEvent =
   | { type: "sources"; sources: Record<string, unknown>[] }
   | { type: "usage"; turn: TurnUsage; project_total: ProjectUsage }
   | { type: "analysis_card"; card: AnalysisCard }
+  | { type: "turn_documents"; document_ids: string[] }
   | { type: "typed_result"; result: TypedResult; status: "complete" | "partial" }
   | { type: "node_run"; plan_graph_hash: string; node_run: NodeRunContract }
   | { type: "plan_graph"; graph_hash: string; planner_version?: string; root: NodeKeyContract; nodes: PlanGraphContract["nodes"]; scenarios?: PlanGraphContract["scenarios"] }
@@ -843,6 +844,8 @@ export async function uploadDocument(
     defer_parse?: boolean;
     /** Прогресс выгрузки в процентах (только с XHR-веткой). */
     onProgress?: (percent: number) => void;
+    /** Workspace (project folder) the upload belongs to. */
+    workspace_id?: string;
   } = {},
   signal?: AbortSignal,
 ): Promise<UploadResponse> {
@@ -853,6 +856,7 @@ export async function uploadDocument(
   fd.append("doc_type", meta.doc_type ?? "");
   fd.append("company_type", meta.company_type ?? "unknown");
   fd.append("ocr_engine", meta.ocr_engine ?? "pymupdf");
+  if (meta.workspace_id) fd.append("workspace_id", meta.workspace_id);
   if (meta.defer_parse) fd.append("defer_parse", "1");
 
   // Прогресс отдаёт только XHR: у fetch нет событий выгрузки тела, а показать
@@ -1120,7 +1124,7 @@ export function chatStream(
 /** #84 C3-1: асинхронный контракт чата. Ход = фоновый прогон на сервере:
  * старт отдаёт run_id сразу, ответ дописывается независимо от браузера. */
 export async function startChatTurn(
-  body: Parameters<typeof chatStream>[0],
+  body: Parameters<typeof chatStream>[0] & { scope?: "all_workspace" },
 ): Promise<{
   schema_version: "1.0";
   event_schema_version: "1.0";
@@ -1134,7 +1138,8 @@ export async function startChatTurn(
     body: JSON.stringify({
       session_id: body.session_id ?? "",
       message: body.message,
-      doc_ids: body.doc_ids ?? [],
+      doc_ids: body.scope ? [] : body.doc_ids ?? [],
+      ...(body.scope ? { scope: body.scope } : {}),
       arch: body.arch ?? "",
       project_id: body.project_id ?? "",
       role: body.role ?? "",

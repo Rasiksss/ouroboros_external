@@ -9,24 +9,31 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from opensearchpy import OpenSearchException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from finengine.assistant import doc_pages, ouro_view
 from finengine.assistant.jobs import JobBoard
-from finengine.assistant.goal_tools import OPEN_KIND
+from finengine.assistant.goal_tools import BEFORE_OPEN, OPEN_KIND
 from finengine.assistant.loop_desk import LoopDesk
-from finengine.assistant.loop_tools import no_loop
+from finengine.assistant.loop_tools import document_loop, no_loop
 from finengine.assistant.ouro_view import STATE_BATCH, Refusal
+from finengine.assistant.search_tool import _default_search
 from finengine.assistant.tool_call import BoundCall
+from finengine.assistant.turn_record import TurnRecord
 from finengine.config import settings
 from finengine.contracts import FileArtifact
 from finengine.contracts.base import result_id_of
+from finengine.models.document import DocumentMeta
 from finengine.ingestion.document_store import get_store
-from finengine.skills.spec.dynamic_run import artifact_content, case_rows
-from finengine.store.blobs import document_text
+from finengine.search.client import SearchUnavailable
+from finengine.search.embeddings import EmbeddingUnavailable
+from finengine.skills.spec.dynamic_run import RunLimits, artifact_content, case_rows
+from finengine.store import state
+from finengine.store.blobs import document_text, document_text_exists
 from finengine.store.cases import get_case_store
 
-BEFORE_OPEN = "Сначала вызови aifa_open: чтение доступно после него."
+DOCUMENT_BATCH = 20
 
 
 class ArtifactIndexQuery(BaseModel):
@@ -70,7 +77,19 @@ class StateTool:
         offset = call.args.get("artifact_offset", 0)
         if "artifact_offset" in call.args and (type(offset) is not int or offset < 0 or not ids or len(ids) != 1 or view != "full"):
             return ouro_view.refusal(Refusal.BAD_ARGUMENTS, "artifact_offset требует один artifact_id, full и целое смещение >= 0")
-        loop = await self._desk.open_loop_of(call)
+        if not ids and index is None and registry_offset is None and "doc_id" not in call.args:
+            opened = await self._desk.report_ids_of(call)
+            if len(opened) > 1:
+                return await asyncio.to_thread(_turn_overview, call.record, opened)
+        if ids or index is not None:
+            if "doc_id" in call.args:
+                return ouro_view.refusal(Refusal.BAD_ARGUMENTS, "Артефакты всего Case запрашиваются без doc_id.")
+            loop = await self._desk.open_loop_of(call)
+        else:
+            selected = await document_loop(self._desk, call)
+            if isinstance(selected, str):
+                return selected
+            loop = selected
         limit = settings.ouroboros_result_limit
         if registry_offset is not None:
             if loop is None:
@@ -80,7 +99,7 @@ class StateTool:
             if loop is None:
                 return no_loop()
             return await asyncio.to_thread(ouro_view.state, loop.session, limit=limit)
-        if loop is None and self._board.of_kind(call.ctx.run_id, OPEN_KIND) is None:
+        if loop is None and self._board.of_kind(call.ctx.run_id, OPEN_KIND, family=True) is None:
             return no_loop(BEFORE_OPEN)
         store = loop.session.runtime.store if loop is not None else get_case_store()
         rows = await asyncio.to_thread(case_rows, store, call.record.user_id, call.record.case_id)
@@ -98,6 +117,33 @@ class StateTool:
 
 def _artifact_id(payload: Any) -> str | None:
     return getattr(payload, "output_id", None) or result_id_of(payload)
+
+
+def _turn_overview(record: TurnRecord, opened: tuple[str, ...]) -> str:
+    store = get_store()
+    rows: list[tuple[object, ...]] = []
+    for doc_id in opened:
+        key = LoopDesk.loop_key(record.run_id, doc_id)
+        saved = state.get(state.LOOP_SESSION, owner=record.user_id, key=key) or {}
+        progress = saved.get("state", {})
+        meta = store.get_document(doc_id)
+        card = {} if meta is None else meta.meta_card
+        turns = progress.get("turns", 0)
+        max_moves = progress.get("max_moves", RunLimits().max_moves)
+        rows.append((
+            doc_id,
+            saved.get("origin", {}).get("filename") or (meta.filename if meta else doc_id),
+            card.get("issuer") or (meta.company_name if meta else "") or "—",
+            card.get("period") or (meta.period if meta else "") or "—",
+            progress.get("profile_id") or (meta.profile_id if meta else None) or "—",
+            turns,
+            max(0, max_moves - turns),
+        ))
+    opened_set = set(opened)
+    return ouro_view.turn_overview(
+        rows, tuple(doc_id for doc_id in record.doc_ids if doc_id not in opened_set),
+        deadline=LoopDesk.report_deadline(record.run_id, record.user_id), limit=settings.ouroboros_result_limit,
+    )
 
 
 def _index_entries(rows: list[dict], output_type: str) -> list[dict]:
@@ -137,31 +183,70 @@ class DocTool:
         self._desk = desk
 
     async def run(self, call: BoundCall) -> str:
-        loop = await self._desk.open_loop_of(call)
-        if loop is None and self._board.of_kind(call.ctx.run_id, OPEN_KIND) is None:
-            return no_loop(BEFORE_OPEN)
         doc_id, pages, query = (call.args.get(key) for key in ("doc_id", "pages", "query"))
+        offset = call.args.get("offset", 0)
+        doc_ids = call.record.doc_ids
+        if doc_id or (call.record.scope != "all_workspace" and len(doc_ids) < 2):
+            loop = await self._desk.open_loop_of(call)
+            if loop is None and self._board.of_kind(call.ctx.run_id, OPEN_KIND, family=True) is None:
+                return no_loop(BEFORE_OPEN)
         if not all(item is None or isinstance(item, str) for item in (doc_id, pages, query)):
             return ouro_view.refusal(Refusal.BAD_ARGUMENTS, "doc_id, pages и query — строки.")
+        if type(offset) is not int or offset < 0 or (doc_id and "offset" in call.args):
+            return ouro_view.refusal(Refusal.BAD_ARGUMENTS, "offset — целое число от 0 для списка документов.")
         if not doc_id:
-            if pages or query:
-                return ouro_view.refusal(Refusal.BAD_ARGUMENTS, "pages и query нужны вместе с doc_id.")
-            return await asyncio.to_thread(_listing, call.record.doc_ids)
+            if pages:
+                return ouro_view.refusal(Refusal.BAD_ARGUMENTS, "pages нужен вместе с doc_id.")
+            return await asyncio.to_thread(_listing, call.record, offset, (query or "").strip())
         if doc_id not in call.record.doc_ids:
             return ouro_view.refusal(Refusal.NO_DOCUMENT, "Такого документа в этом ходе нет: список — aifa_doc без аргументов.")
-        text = await asyncio.to_thread(document_text, doc_id)
+        text = await asyncio.to_thread(_text_of_document, doc_id)
         if not text:
             return ouro_view.refusal(Refusal.NO_DOCUMENT, "Текст документа ещё не готов или не распознан: подожди и повтори.")
         return _reading(doc_id, text, pages, query)
 
 
-def _listing(doc_ids: tuple[str, ...]) -> str:
-    listed = []
-    for doc_id in doc_ids:
-        meta = get_store().get_document(doc_id)
-        name = (getattr(meta, "company_name", "") or getattr(meta, "filename", "") or doc_id) if meta else doc_id
-        listed.append((doc_id, str(name), len(doc_pages.pages_of(document_text(doc_id) or ""))))
-    return ouro_view.documents(listed)
+def _text_of_document(doc_id: str) -> str | None:
+    if get_store().get_document(doc_id) is None:
+        return None
+    return document_text(doc_id)
+
+
+def _listing(record: TurnRecord, offset: int, query: str) -> str:
+    doc_ids = record.doc_ids
+    ranking_unavailable = False
+    if query and doc_ids:
+        try:
+            search = _default_search(record, text_exists=document_text_exists)
+            workspace_id = record.workspace_id if record.scope == "all_workspace" else None
+            ranks = search.select_documents(list(doc_ids), query, workspace_id=workspace_id)
+        except (SearchUnavailable, EmbeddingUnavailable, OpenSearchException):
+            ranking_unavailable = True
+        else:
+            allowed = set(doc_ids)
+            doc_ids = tuple(dict.fromkeys([*(rank.document_id for rank in ranks if rank.document_id in allowed), *doc_ids]))
+    listed: list[tuple[DocumentMeta, bool] | None] = []
+    for doc_id in doc_ids[offset:offset + DOCUMENT_BATCH]:
+        store = get_store()
+        meta = store.get_document(doc_id)
+        if meta is None:
+            listed.append(None)
+            continue
+        ready = document_text_exists(doc_id)
+        if ready and meta.text_pages is None:
+            text = document_text(doc_id)
+            if text is None:
+                ready = False
+            else:
+                meta.text_pages = len(doc_pages.pages_of(text))
+                store.set_text_pages(doc_id, meta.text_pages, if_missing=True)
+        listed.append((meta, ready))
+    listed_ids = [entry[0].doc_id for entry in listed if entry is not None]
+    fact_counts = get_case_store().metric_fact_counts(record.user_id, record.case_id, listed_ids) if listed_ids else {}
+    return ouro_view.documents(
+        listed, offset=offset, total=len(doc_ids), limit=settings.ouroboros_result_limit,
+        ranking_unavailable=ranking_unavailable, fact_counts=fact_counts,
+    )
 
 
 def _reading(doc_id: str, text: str, pages: str | None, query: str | None) -> str:

@@ -60,6 +60,7 @@ from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable, Iterable
 
 from finengine.config import settings
+from finengine.store.cache import get_cache
 
 log = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ _ВЛАДЕЛЕЦ = "_"
 _FILE_LOCK = threading.Lock()
 
 
-def append_event(run_id: str, kind: str, event: dict) -> None:
+def append_event(run_id: str, kind: str, event: dict, *, required: bool = False) -> None:
     """Дописать событие в журнал прогона. Отказ журнала не роняет прогон.
 
     🔴 ЖУРНАЛ ПЕРЕЕХАЛ С ТОМА В ОБЩЕЕ ХРАНИЛИЩЕ (26.08.2026). Пока он был
@@ -110,7 +111,7 @@ def append_event(run_id: str, kind: str, event: dict) -> None:
     """
     from finengine.store import journals  # noqa: PLC0415
 
-    journals.append(вид_журнала(kind), owner=_ВЛАДЕЛЕЦ, key=run_id, entry=event)
+    journals.append(вид_журнала(kind), owner=_ВЛАДЕЛЕЦ, key=run_id, entry=event, required=required)
 
 
 # ── Per-run state ─────────────────────────────────────────────────────────
@@ -135,17 +136,24 @@ class RunState:
         self.finished_at: float | None = None
         self.error: str | None = None
         self.seq: int = 0
+        self._sent_event_keys: set[str] = set()
 
-    def emit(self, event: dict) -> None:
+    def emit(self, event: dict, *, event_key: str = "") -> None:
         """Журнал + память + локальные наблюдатели + шина.
 
         Номер события присваивается ЗДЕСЬ и только здесь: он же уходит в шину,
         и по нему подписчик на чужой реплике отбрасывает то, что уже прочитал
         из журнала.
         """
+        if event_key:
+            if event_key in self._sent_event_keys:
+                return
+            append_event(self.run_id, self.kind, event, required=True)
+            self._sent_event_keys.add(event_key)
         self.seq += 1
         self.events.append(event)
-        append_event(self.run_id, self.kind, event)
+        if not event_key:
+            append_event(self.run_id, self.kind, event)
         for q in list(self.observers):
             try:
                 q.put_nowait(event)
@@ -353,6 +361,35 @@ def emit_to_run(run_id: str, event: dict) -> bool:
     return True
 
 
+async def emit_run_batch(run_id: str, batch_id: str, events: list[dict]) -> None:
+    """Wait for the live run owner to apply an idempotent terminal batch."""
+    local = get_run(run_id)
+    if local is not None and not local.finished:
+        _emit_batch(local, batch_id, events)
+        return
+    cache = get_cache()
+    key = _batch_ack_key(run_id, batch_id)
+    command = {"cmd": "emit_batch", "batch_id": batch_id, "events": events}
+    async with asyncio.timeout(5):
+        next_send = 0.0
+        while not await asyncio.to_thread(cache.get, key):
+            now = time.monotonic()
+            if now >= next_send:
+                if not tell_run(run_id, command):
+                    raise RuntimeError("Владелец прогона недоступен")
+                next_send = now + 1.0
+            await asyncio.sleep(0.05)
+
+
+def _batch_ack_key(run_id: str, batch_id: str) -> str:
+    return f"run:{run_id}:batch:{batch_id}"
+
+
+def _emit_batch(owner: RunState, batch_id: str, events: list[dict]) -> None:
+    for number, event in enumerate(events):
+        owner.emit(event, event_key=f"{batch_id}:{number}")
+
+
 def tell_run(run_id: str, command: dict) -> bool:
     """Передать команду владельцу живого прогона (на любой реплике); `False` — прогона нет или он закрыт.
 
@@ -410,6 +447,13 @@ async def _слушать_команды(state: "RunState") -> None:
                 событие = сообщение.get("event")
                 if isinstance(событие, dict):
                     state.emit(событие)
+            if приказ == "emit_batch" and not state.finished:
+                try:
+                    batch_id, events = сообщение["batch_id"], сообщение["events"]
+                    _emit_batch(state, batch_id, events)
+                    await asyncio.to_thread(get_cache().set, _batch_ack_key(state.run_id, batch_id), True, 600)
+                except Exception:  # noqa: BLE001 — отправитель повторит неподтверждённый пакет
+                    log.warning("пакет итога прогона %s остался без подтверждения", state.run_id[:8], exc_info=True)
             обработчик = state.commands.get(str(приказ))
             if обработчик is not None and not state.finished:
                 обработчик(сообщение)

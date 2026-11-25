@@ -39,7 +39,10 @@ TOOLS = (
         description=(
             "Открыть цикл: mode=report (по умолчанию) по отчёту или mode=market для рыночного дайджеста без PDF."
         ),
-        schema={"type": "object", "properties": {"mode": {"type": "string", "enum": ["report", "market"]}}},
+        schema={
+            "type": "object",
+            "properties": {"mode": {"type": "string", "enum": ["report", "market"]}, "doc_id": {"type": "string"}},
+        },
         capability_class="mutative",
     ),
     Tool(
@@ -65,6 +68,7 @@ TOOLS = (
         schema={
             "type": "object",
             "properties": {
+                "doc_id": {"type": "string"},
                 "registry_offset": {
                     "type": "integer",
                     "minimum": 0,
@@ -95,7 +99,40 @@ TOOLS = (
         description="Документы хода или распознанный текст документа по страницам либо поиском.",
         schema={
             "type": "object",
-            "properties": {"doc_id": {"type": "string"}, "pages": {"type": "string"}, "query": {"type": "string"}},
+            "properties": {
+                "doc_id": {"type": "string"},
+                "pages": {"type": "string"},
+                "query": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+        },
+        capability_class="read_only",
+    ),
+    Tool(
+        name="aifa_search",
+        description="Двухстадийный поиск по документам хода: сначала выбор документов, затем фрагменты со страницами.",
+        schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "doc_ids": {"type": "array", "items": {"type": "string"}},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                "mode": {"type": "string", "enum": ["hybrid", "lexical"]},
+            },
+            "required": ["query"],
+        },
+        capability_class="read_only",
+    ),
+    Tool(
+        name="aifa_compare",
+        description="Сравнивает факты Case по id: динамика, компании или сверка источников.",
+        schema={
+            "type": "object",
+            "properties": {
+                "preset": {"type": "string", "enum": ["retrospective", "peer_comparison", "cross_source_verification"]},
+                "artifact_ids": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 20},
+            },
+            "required": ["preset", "artifact_ids"],
         },
         capability_class="read_only",
     ),
@@ -108,6 +145,7 @@ TOOLS = (
         schema={
             "type": "object",
             "properties": {
+                "doc_id": {"type": "string"},
                 "action": {"type": "string", "enum": ["list", "get"]},
                 "name": {"type": "string"},
                 "offset": {"type": "integer", "minimum": 0},
@@ -122,6 +160,7 @@ TOOLS = (
         schema={
             "type": "object",
             "properties": {
+                "doc_id": {"type": "string"},
                 "objective": {"type": "string"},
                 "reason": {"type": "string"},
                 "plan": {"type": "array", "items": {"type": "string"}},
@@ -229,6 +268,7 @@ TOOLS = (
         schema={
             "type": "object",
             "properties": {
+                "doc_id": {"type": "string"},
                 "name": {"type": "string"},
                 "purpose": {"type": "string"},
                 "requires": {
@@ -253,6 +293,7 @@ TOOLS = (
         schema={
             "type": "object",
             "properties": {
+                "doc_id": {"type": "string"},
                 "label": {"type": "string"},
                 "status": {"type": "string", "enum": ["ok", "error", "done"]},
                 "note": {"type": "string"},
